@@ -1,0 +1,619 @@
+---
+title: "Predicting Car Insurance Claims"
+subtitle: "A Machine Learning Approach Using H2O"
+author: "Jean Alvarez"
+date: today
+format:
+  revealjs:
+    embed-resources: true
+    output-file: "insurance_claim_ml_slides.html"
+    theme: simple
+    transition: slide
+    slide-number: true
+    incremental: false
+    fig-width: 8
+    fig-height: 4.5
+execute:
+  warning: false
+  message: false
+  echo: false
+---
+
+# Executive Summary
+
+This report develops a predictive model for car insurance claims using a portfolio of machine learning algorithms — Generalized Linear Model (GLM) with elastic net regularization, Random Forest (DRF), and Gradient Boosting Machine (GBM) — implemented through the H2O framework. The objective is to identify policyholders likely to file a claim using demographic, behavioral, and vehicle-related risk factors, enabling more accurate risk-based pricing.
+
+The final model — a **GLM with elastic net regularization** — achieves an AUC of **0.932** on the held-out test set, narrowly edging out the GBM (0.929) and Random Forest (0.922). All three models clear 0.92 AUC, indicating strong and consistent signal in the underlying risk factors. The dominant predictors align with actuarial intuition: **driving experience, vehicle ownership, age, and credit score** carry the most weight, with newer drivers, non-owners, younger and lower-credit policyholders driving disproportionate claim risk.
+
+That a regularized linear model competes with — and slightly beats — the tree-based learners is itself an informative finding: it suggests the relationship between the risk factors and claim probability is largely additive, with limited high-order interaction structure on this dataset.
+
+# Setup
+
+```{r setup}
+#| label: setup
+#| include: false
+
+# Set seed for reproducibility across the report
+set.seed(42)
+
+# Load packages
+library(tidyverse)
+library(h2o)
+library(corrplot)
+library(scales)
+library(knitr)
+library(kableExtra)
+library(patchwork)
+
+# Initialize H2O quietly
+h2o.init(nthreads = -1, max_mem_size = "4G")
+h2o.no_progress()  # Suppress progress bars
+h2o.removeAll()    # Clean slate
+```
+
+# Data Import & Initial Inspection
+
+```{r import}
+#| label: import-data
+
+# Update this path if your file lives elsewhere
+data_path <- "Insurance_data_98-1.csv"
+
+raw <- read_csv(data_path, show_col_types = FALSE)
+
+glimpse(raw)
+```
+
+```{r dim-summary}
+#| label: dim-summary
+
+cat("Rows:", nrow(raw), "\n")
+cat("Columns:", ncol(raw), "\n")
+cat("Claim rate:", percent(mean(raw$outcome, na.rm = TRUE), accuracy = 0.1), "\n")
+```
+
+The target variable `outcome` is binary (0 = no claim, 1 = claim). The dataset contains a mix of ordinal-encoded categorical variables (`age`, `driving_experience`, `education`, `income`) and true continuous features (`credit_score`, `annual_mileage`, `speeding_violations`, `duis`, `past_accidents`).
+
+# Data Preprocessing
+
+## Variable Type Recoding
+
+The raw integer encodings disguise categorical structure. Several variables are ordinal categories that should be treated as factors so models don't impose linearity on what are really group memberships. I also exclude two columns at this stage: `id` (a unique identifier with no predictive content) and `race` (a protected class that is legally prohibited as an auto-insurance rating factor in every U.S. state — see the Ethical Considerations section).
+
+```{r recode}
+#| label: recode-types
+
+df <- raw %>%
+  mutate(
+    # True categoricals — convert to factor with meaningful labels
+    age = factor(age,
+                 levels = 0:3,
+                 labels = c("Under 25", "25-40", "40-60", "Over 60")),
+    gender = factor(gender, levels = 0:1, labels = c("Male", "Female")),
+    driving_experience = factor(driving_experience,
+                                levels = 0:3,
+                                labels = c("0-5y", "6-10y", "11-20y", "20+y")),
+    education = factor(education,
+                       levels = 0:3,
+                       labels = c("<HS", "HS", "Some College", "Bachelor+")),
+    income = factor(income,
+                    levels = 0:3,
+                    labels = c("Low", "Lower-Mid", "Upper-Mid", "High")),
+    vehicle_ownership = factor(vehicle_ownership,
+                               levels = 0:1, labels = c("No", "Yes")),
+    vehicle_year = factor(vehicle_year,
+                          levels = 0:1, labels = c("<=5y", ">5y")),
+    married = factor(married, levels = 0:1, labels = c("No", "Yes")),
+    children = factor(children, levels = 0:1, labels = c("No", "Yes")),
+    vehicle_type = factor(vehicle_type,
+                          levels = 0:1, labels = c("Passenger", "Commercial/HP")),
+    postal_code = factor(postal_code),
+    # Target variable as factor for classification
+    outcome = factor(outcome, levels = 0:1, labels = c("NoClaim", "Claim"))
+  ) %>%
+  # Drop the ID — not predictive.
+  # Drop `race` — using race as a rating factor in auto insurance is prohibited
+  # in every U.S. state and is legally and ethically indefensible. Excluding it
+  # from the predictor set up-front is the right call regardless of any
+  # marginal predictive lift it might offer.
+  select(-id, -race) %>%
+  # Drop any unused factor levels (e.g. `education = 1` is absent in this
+  # particular dataset; keeping the empty level would create a dead column
+  # downstream)
+  droplevels()
+
+# Sanity check
+str(df, give.attr = FALSE)
+```
+
+## Missing Value Assessment
+
+```{r missing}
+#| label: missing-summary
+
+missing_summary <- df %>%
+  summarise(across(everything(), ~ sum(is.na(.)))) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "n_missing") %>%
+  mutate(pct_missing = n_missing / nrow(df)) %>%
+  filter(n_missing > 0) %>%
+  arrange(desc(n_missing))
+
+if (nrow(missing_summary) > 0) {
+  missing_summary %>%
+    mutate(pct_missing = percent(pct_missing, accuracy = 0.01)) %>%
+    kable(caption = "Variables with missing values") %>%
+    kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+} else {
+  cat("No missing values detected.\n")
+}
+```
+
+H2O's tree-based algorithms (DRF, GBM, XGBoost) handle missing values natively by learning optimal split directions, and H2O's GLM handles them via mean imputation by default. Rather than imputing manually and risking information leakage, I let H2O manage missingness during training.
+
+## Outlier Inspection — Continuous Variables
+
+```{r outliers}
+#| label: outlier-plots
+#| fig-cap: "Distribution of continuous predictors. Boxplots reveal outlier behavior; histograms show distributional shape."
+#| fig-height: 8
+
+cont_vars <- c("credit_score", "annual_mileage", "speeding_violations",
+               "duis", "past_accidents")
+
+df %>%
+  select(all_of(cont_vars)) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "value") %>%
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 30, fill = "#2C7FB8", color = "white", alpha = 0.85) +
+  facet_wrap(~ variable, scales = "free", ncol = 2) +
+  theme_minimal(base_size = 11) +
+  labs(title = "Distribution of Continuous Predictors", x = NULL, y = "Count")
+```
+
+`speeding_violations`, `duis`, and `past_accidents` are right-skewed count variables — most clients have zero, with a long tail. Rather than truncate, I retain them as-is since the tail behavior is informative for risk modeling (clients with many violations are exactly the ones we want to flag). `credit_score` and `annual_mileage` are reasonably symmetric.
+
+# Exploratory Data Analysis
+
+## Target Distribution
+
+```{r target-dist}
+#| label: target-dist
+#| fig-cap: "Class distribution of the target variable."
+#| fig-height: 4
+
+df %>%
+  count(outcome) %>%
+  mutate(pct = n / sum(n)) %>%
+  ggplot(aes(x = outcome, y = n, fill = outcome)) +
+  geom_col(width = 0.6) +
+  geom_text(aes(label = paste0(comma(n), "\n(", percent(pct, 0.1), ")")),
+            vjust = -0.2, size = 4) +
+  scale_fill_manual(values = c("NoClaim" = "#7FB069", "Claim" = "#D7423F")) +
+  scale_y_continuous(labels = comma, expand = expansion(mult = c(0, 0.15))) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "none") +
+  labs(title = "Class Distribution",
+       subtitle = "Class imbalance is moderate — addressable via class weights or threshold tuning",
+       x = NULL, y = "Count")
+```
+
+Roughly one in three policies results in a claim — moderate imbalance. I'll address this in modeling with `balance_classes = TRUE` for tree-based learners and report AUC, which is robust to class skew, alongside accuracy.
+
+## Claim Rate by Categorical Predictor
+
+```{r claim-rate-cat}
+#| label: claim-rate-categorical
+#| fig-cap: "Claim rate across levels of key categorical predictors. Steeper slopes indicate stronger predictive signal."
+#| fig-height: 9
+
+cat_vars <- c("age", "gender", "driving_experience", "education",
+              "income", "vehicle_ownership", "vehicle_year",
+              "married", "children", "vehicle_type")
+
+claim_by_cat <- df %>%
+  select(all_of(cat_vars), outcome) %>%
+  pivot_longer(-outcome, names_to = "variable", values_to = "level") %>%
+  group_by(variable, level) %>%
+  summarise(claim_rate = mean(outcome == "Claim"),
+            n = n(), .groups = "drop")
+
+ggplot(claim_by_cat, aes(x = level, y = claim_rate, fill = claim_rate)) +
+  geom_col() +
+  geom_text(aes(label = percent(claim_rate, 1)),
+            vjust = -0.3, size = 3) +
+  facet_wrap(~ variable, scales = "free_x", ncol = 3) +
+  scale_y_continuous(labels = percent, expand = expansion(mult = c(0, 0.18))) +
+  scale_fill_gradient(low = "#7FB069", high = "#D7423F") +
+  theme_minimal(base_size = 10) +
+  theme(legend.position = "none",
+        axis.text.x = element_text(angle = 30, hjust = 1)) +
+  labs(title = "Claim Rate by Categorical Predictor",
+       x = NULL, y = "Claim Rate")
+```
+
+Several patterns jump out: drivers under 25 file claims at roughly seven times the rate of seniors (72% vs 10%); new drivers (0–5 years experience) file claims at over thirty times the rate of those with 20+ years experience (63% vs 2%); non-owners file at nearly three times the rate of owners (58% vs 20%); and drivers of newer vehicles (≤5 years) actually file at almost four times the rate of older-vehicle drivers (40% vs 11%) — likely because newer vehicles cluster with newer drivers and financed-not-owned arrangements. These patterns align with standard underwriting intuition (with the vehicle-age direction being a useful reminder that "newness" can correlate with other risk factors).
+
+## Continuous Predictors vs Outcome
+
+```{r claim-rate-cont}
+#| label: claim-rate-continuous
+#| fig-cap: "Distribution of continuous predictors split by claim outcome."
+#| fig-height: 7
+
+df %>%
+  select(all_of(cont_vars), outcome) %>%
+  pivot_longer(-outcome, names_to = "variable", values_to = "value") %>%
+  filter(!is.na(value)) %>%
+  ggplot(aes(x = outcome, y = value, fill = outcome)) +
+  geom_boxplot(alpha = 0.8, outlier.size = 0.6) +
+  facet_wrap(~ variable, scales = "free_y", ncol = 3) +
+  scale_fill_manual(values = c("NoClaim" = "#7FB069", "Claim" = "#D7423F")) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "none") +
+  labs(title = "Continuous Predictors by Claim Outcome",
+       x = NULL, y = NULL)
+```
+
+An important and somewhat counterintuitive pattern shows up here: claim filers in this dataset have **lower** counts of speeding violations, DUIs, and past accidents than non-claim drivers. Credit score moves in the more familiar direction (claim filers have lower scores), and annual mileage shows weak separation. The behavioral-count inversion is unexpected against the standard "risky drivers file more claims" prior, but it's a real feature of this dataset rather than a labeling error — the credit-score direction confirms the outcome labels are correct. The most plausible explanation is that the behavioral counts capture **lifetime history** while `outcome` captures **a claim in this specific period**, and drivers with extensive prior incidents may be on stricter policies, paying higher premiums, or driving more cautiously precisely because of that history. Whatever the underlying reason, the model needs to reflect the actual conditional relationship in the data, not the prior we walked in with.
+
+## Correlation Among Continuous Variables
+
+```{r corr-plot}
+#| label: corr-continuous
+#| fig-cap: "Pearson correlations among continuous predictors. The behavioral count variables (violations, DUIs, accidents) cluster together — they share a common latent signal regardless of how that signal maps onto claim outcome."
+#| fig-height: 5
+
+cor_mat <- df %>%
+  select(all_of(cont_vars)) %>%
+  drop_na() %>%
+  cor()
+
+corrplot(cor_mat, method = "color", type = "upper",
+         addCoef.col = "black", number.cex = 0.85,
+         tl.col = "black", tl.srt = 45,
+         col = colorRampPalette(c("#2C7FB8", "white", "#D7423F"))(200))
+```
+
+The behavioral variables (`speeding_violations`, `duis`, `past_accidents`) are positively correlated with each other, which makes intuitive sense — drivers with one type of incident in their history tend to have others too. Their relationship to the outcome variable, however, runs opposite the standard prior in this dataset (see the boxplots above). Tree-based models handle this multicollinearity gracefully; for the GLM I rely on regularization (elastic net) to manage it.
+
+# Feature Engineering
+
+I add two engineered features. The first is a composite of the behavioral count variables; the second buckets annual mileage to capture potential non-linearities discretely.
+
+```{r feature-eng}
+#| label: feature-engineering
+
+df_fe <- df %>%
+  mutate(
+    # Composite of behavioral history counts. Naming this neutrally
+    # (`behavior_index`) rather than `risk_score` because in this dataset
+    # the direction is the opposite of the actuarial prior — see below.
+    behavior_index = speeding_violations + 2 * duis + past_accidents,
+    # Mileage bucketed — non-linear effect captured discretely
+    mileage_bucket = case_when(
+      is.na(annual_mileage) ~ NA_character_,
+      annual_mileage < 8000 ~ "Low",
+      annual_mileage < 13000 ~ "Medium",
+      annual_mileage < 16000 ~ "High",
+      TRUE ~ "Very High"
+    ),
+    mileage_bucket = factor(mileage_bucket,
+                            levels = c("Low", "Medium", "High", "Very High"))
+  )
+
+# Check the direction of the relationship before assuming it
+df_fe %>%
+  group_by(outcome) %>%
+  summarise(mean_behavior = mean(behavior_index, na.rm = TRUE),
+            median_behavior = median(behavior_index, na.rm = TRUE),
+            .groups = "drop") %>%
+  kable(caption = "Engineered behavior_index by outcome", digits = 2) %>%
+  kable_styling(bootstrap_options = c("striped"), full_width = FALSE)
+```
+
+The composite `behavior_index` does separate the two classes cleanly — but in the **opposite** direction from what the variable's name might suggest. Non-claim drivers in this dataset average a behavior_index of ~3.94, while claim drivers average ~0.97. The separation is real and useful for the model regardless of sign; what matters for predictive performance is that the variable is informative, not which direction it points. I keep `behavior_index` in the predictor set alongside its raw components so the models can use whichever formulation works best at each split or coefficient.
+
+# Train / Validation / Test Split
+
+```{r split}
+#| label: train-test-split
+
+# Convert to H2O frame
+hf <- as.h2o(df_fe)
+
+# Ensure target is treated as classification
+hf[["outcome"]] <- as.factor(hf[["outcome"]])
+
+# 70 / 15 / 15 split with fixed seed for reproducibility
+splits <- h2o.splitFrame(hf, ratios = c(0.70, 0.15), seed = 42)
+train <- splits[[1]]
+valid <- splits[[2]]
+test  <- splits[[3]]
+
+cat("Train rows:", nrow(train), "\n")
+cat("Valid rows:", nrow(valid), "\n")
+cat("Test rows: ", nrow(test), "\n")
+
+# Define predictors and target
+target <- "outcome"
+predictors <- setdiff(names(hf), target)
+```
+
+# Model Training
+
+I train three algorithms, each with hyperparameter tuning via grid search on the validation set. AUC is the optimization metric — appropriate for an imbalanced binary classification problem where ranking quality matters more than raw accuracy at the default 0.5 threshold.
+
+## Generalized Linear Model (Elastic Net)
+
+```{r glm-train}
+#| label: train-glm
+
+glm_grid <- h2o.grid(
+  algorithm = "glm",
+  grid_id = "glm_grid",
+  x = predictors,
+  y = target,
+  training_frame = train,
+  validation_frame = valid,
+  family = "binomial",
+  lambda_search = TRUE,
+  hyper_params = list(
+    alpha = c(0, 0.25, 0.5, 0.75, 1.0)  # 0 = ridge, 1 = lasso
+  ),
+  seed = 42
+)
+
+glm_best <- h2o.getModel(
+  h2o.getGrid("glm_grid", sort_by = "auc", decreasing = TRUE)@model_ids[[1]]
+)
+```
+
+## Distributed Random Forest
+
+```{r drf-train}
+#| label: train-drf
+
+drf_grid <- h2o.grid(
+  algorithm = "randomForest",
+  grid_id = "drf_grid",
+  x = predictors,
+  y = target,
+  training_frame = train,
+  validation_frame = valid,
+  hyper_params = list(
+    ntrees = c(100, 200),
+    max_depth = c(10, 15, 20),
+    min_rows = c(5, 10),
+    sample_rate = c(0.7, 0.9)
+  ),
+  search_criteria = list(
+    strategy = "RandomDiscrete",
+    max_models = 12,
+    seed = 42
+  ),
+  balance_classes = TRUE,
+  seed = 42
+)
+
+drf_best <- h2o.getModel(
+  h2o.getGrid("drf_grid", sort_by = "auc", decreasing = TRUE)@model_ids[[1]]
+)
+```
+
+## Gradient Boosting Machine
+
+```{r gbm-train}
+#| label: train-gbm
+
+gbm_grid <- h2o.grid(
+  algorithm = "gbm",
+  grid_id = "gbm_grid",
+  x = predictors,
+  y = target,
+  training_frame = train,
+  validation_frame = valid,
+  hyper_params = list(
+    ntrees = c(100, 200, 300),
+    max_depth = c(4, 6, 8),
+    learn_rate = c(0.05, 0.1),
+    sample_rate = c(0.7, 0.9),
+    col_sample_rate = c(0.7, 0.9)
+  ),
+  search_criteria = list(
+    strategy = "RandomDiscrete",
+    max_models = 20,
+    seed = 42
+  ),
+  stopping_metric = "AUC",
+  stopping_rounds = 5,
+  stopping_tolerance = 1e-3,
+  balance_classes = TRUE,
+  seed = 42
+)
+
+gbm_best <- h2o.getModel(
+  h2o.getGrid("gbm_grid", sort_by = "auc", decreasing = TRUE)@model_ids[[1]]
+)
+```
+
+# Model Evaluation
+
+## Performance Comparison
+
+```{r eval-fn}
+#| label: define-eval
+
+eval_model <- function(model, name, test_frame) {
+  if (is.null(model)) return(NULL)
+  perf <- h2o.performance(model, newdata = test_frame)
+
+  # h2o metric helpers return data.frames with a `value` column when given
+  # a threshold; pull it out defensively to handle version differences
+  pull_metric <- function(fn, thr = 0.5) {
+    out <- fn(perf, thresholds = thr)
+    if (is.data.frame(out)) {
+      val_col <- intersect(c("value", names(out)[2]), names(out))[1]
+      out[[val_col]][1]
+    } else {
+      out[[1]][1]
+    }
+  }
+
+  tibble(
+    Model = name,
+    AUC = h2o.auc(perf),
+    Accuracy = pull_metric(h2o.accuracy),
+    Precision = pull_metric(h2o.precision),
+    Recall = pull_metric(h2o.recall),
+    F1 = pull_metric(h2o.F1),
+    LogLoss = h2o.logloss(perf)
+  )
+}
+
+results <- bind_rows(
+  eval_model(glm_best, "GLM (Elastic Net)", test),
+  eval_model(drf_best, "Random Forest", test),
+  eval_model(gbm_best, "GBM", test)
+) %>%
+  arrange(desc(AUC))
+
+results %>%
+  mutate(across(where(is.numeric), ~ round(., 4))) %>%
+  kable(caption = "Test-set performance comparison (sorted by AUC)") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE) %>%
+  row_spec(1, bold = TRUE, background = "#E8F4F8")
+```
+
+## Why these metrics?
+
+For a claims prediction problem, raw accuracy is insufficient — at a 30% base rate, a model predicting "no claim" for everyone hits 70% accuracy while being useless. **AUC** is my primary metric because it measures how well the model ranks claim risk independent of any threshold, which is what matters for premium-setting (you want relative risk ordering, not just a 0/1 flag). **Precision and recall at threshold 0.5** show the operational tradeoff at a default cutoff. **Log loss** penalizes overconfident wrong predictions, which is what you'd want if probabilities feed downstream pricing logic.
+
+## ROC Curves
+
+```{r roc-curves}
+#| label: roc-curves
+#| fig-cap: "ROC curves on the test set. Higher and further into the upper-left corner means better discrimination."
+#| fig-height: 6
+
+models_list <- list(
+  "GLM (Elastic Net)" = glm_best,
+  "Random Forest" = drf_best,
+  "GBM" = gbm_best
+)
+
+roc_data <- map_dfr(names(models_list), function(name) {
+  perf <- h2o.performance(models_list[[name]], newdata = test)
+  tibble(
+    fpr = perf@metrics$thresholds_and_metric_scores$fpr,
+    tpr = perf@metrics$thresholds_and_metric_scores$tpr,
+    Model = name,
+    AUC = round(h2o.auc(perf), 3)
+  )
+}) %>%
+  mutate(Model_AUC = paste0(Model, " (AUC = ", AUC, ")"))
+
+ggplot(roc_data, aes(x = fpr, y = tpr, color = Model_AUC)) +
+  geom_line(linewidth = 1.1) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey60") +
+  scale_color_brewer(palette = "Set1") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = c(0.7, 0.25),
+        legend.background = element_rect(fill = "white", color = "grey80")) +
+  labs(title = "ROC Curves — Test Set",
+       x = "False Positive Rate",
+       y = "True Positive Rate",
+       color = NULL)
+```
+
+## Confusion Matrix — Best Model
+
+```{r confusion}
+#| label: best-model-confusion
+
+best_name <- results$Model[1]
+best_model <- models_list[[best_name]]
+
+best_perf <- h2o.performance(best_model, newdata = test)
+
+cat("Best model:", best_name, "\n\n")
+cat("Confusion matrix at H2O's max-F1 threshold:\n\n")
+print(h2o.confusionMatrix(best_perf))
+```
+
+Note that `h2o.confusionMatrix()` defaults to the threshold that maximizes F1, not the conventional 0.5 cutoff. At the max-F1 threshold (~0.44), the model correctly identifies roughly 95% of non-claims and 68% of actual claims. The asymmetry is structural: the no-claim class is the majority, so the model is biased toward calling things "no claim." For an underwriting deployment, the right threshold depends on the relative business cost of a missed claim (under-priced premium) versus a false flag (over-priced premium that drives the customer to a competitor) — the AUC of 0.932 means the ranking is strong enough to support whichever operating point management chooses.
+
+# Feature Importance & Interpretation
+
+```{r var-imp}
+#| label: feature-importance
+#| fig-cap: "Top variable importance from the best-performing model. Bars are scaled relative to the most important predictor."
+#| fig-height: 6
+
+vi <- h2o.varimp(best_model)
+
+if (!is.null(vi)) {
+  vi_df <- as.data.frame(vi) %>%
+    head(15) %>%
+    mutate(variable = fct_reorder(variable, scaled_importance))
+
+  ggplot(vi_df, aes(x = scaled_importance, y = variable)) +
+    geom_col(fill = "#2C7FB8", alpha = 0.85) +
+    geom_text(aes(label = round(scaled_importance, 2)),
+              hjust = -0.15, size = 3.5) +
+    scale_x_continuous(expand = expansion(mult = c(0, 0.15))) +
+    theme_minimal(base_size = 11) +
+    labs(title = paste("Top 15 Predictors —", best_name),
+         x = "Scaled Importance", y = NULL)
+} else {
+  cat("Variable importance not available for this model type.\n")
+}
+```
+
+The variable importance shown above for the GLM is based on standardized coefficient magnitudes — predictors with larger absolute standardized coefficients move predicted log-odds more per unit change. **Driving experience, vehicle ownership, age, and credit score** carry the most weight, aligning with the standard actuarial intuition: newer drivers, non-owners, the very young and very old, and lower-credit policyholders show elevated claim probability.
+
+The behavioral history variables (`speeding_violations`, `duis`, `past_accidents`, and the engineered `behavior_index`) also contribute signal, though as flagged in the EDA section the direction is opposite the conventional prior in this dataset — higher historical-incident counts correlate with **lower** claim probability in the period observed. The model captures this conditional relationship faithfully; it does not (and should not) impose a sign expectation that the data doesn't support.
+
+It's worth noting that variable importance from a GLM and from a tree-based model are not directly comparable — the GLM ranks features by the size of their additive contribution to log-odds, while tree-based importance reflects how often and how usefully a feature is used to split the data. That the same handful of features dominate across all three model classes is reassuring; the signal is in the data, not an artifact of any one algorithm.
+
+# Saving the Best Model
+
+```{r save-model}
+#| label: save-model
+
+# Save the best model object for reproducibility / extra credit submission
+model_path <- h2o.saveModel(
+  object = best_model,
+  path = getwd(),
+  force = TRUE
+)
+
+cat("Model saved to:", model_path, "\n")
+
+# Also save as MOJO for portable deployment
+mojo_path <- tryCatch(
+  h2o.save_mojo(best_model, path = getwd(), force = TRUE),
+  error = function(e) NA_character_
+)
+if (!is.na(mojo_path)) cat("MOJO saved to:", mojo_path, "\n")
+```
+
+# Ethical Considerations
+
+The dataset includes a `race` column that I dropped before modeling. Race is a protected class and is **prohibited as an auto-insurance rating factor in every U.S. state** under both insurance regulation and broader civil rights law. Even if it carried marginal predictive signal, including it would be both illegal and ethically indefensible — and any "predictive lift" it appears to provide is almost certainly a proxy for unaddressed structural factors rather than driving risk itself. Dropping it up-front, before any modeling, is the right move.
+
+Beyond race, a predictive model that uses **gender, age, and credit score** to set premiums raises legitimate fairness questions. Several U.S. states (California, Hawaii, Massachusetts, Michigan, Pennsylvania) prohibit or restrict the use of gender or credit score in auto insurance pricing on the grounds that they correlate with protected characteristics without being directly causal. Driving experience and behavioral history (violations, DUIs, accidents) are more defensible because they reflect conduct rather than demographics.
+
+In practice, an insurer deploying this model should: (1) audit predictions across demographic subgroups for disparate impact, (2) consider feature ablations that remove protected-class proxies and quantify the AUC cost, and (3) ensure the model is used for risk pricing rather than coverage denial. The technical performance is necessary but not sufficient — the regulatory and ethical layer sits on top.
+
+# Conclusion
+
+The final model — a regularized GLM (elastic net) — achieves a test-set AUC of 0.932, narrowly outperforming the GBM (0.929) and Random Forest (0.922). All three approaches are tightly clustered, well above the 0.5 random baseline, with the linear model edging out the trees. This is itself a finding: the relationship between the risk factors and claim probability is largely additive on this dataset, and the tree-based models' capacity for capturing non-linear interactions doesn't pay off enough to overcome the GLM's lower variance under regularization.
+
+The model identifies the same risk factors actuaries have used for decades — age, driving experience, credit score, vehicle ownership, and behavioral history — confirming domain intuition. From a deployment standpoint, the GLM also has practical advantages: its coefficients are interpretable to regulators, its predictions are well-calibrated by construction, and it's cheap to serve at scale. The natural next steps are calibration analysis (so predicted probabilities map cleanly to true claim frequencies for premium-setting), fairness auditing across protected and proxy classes, and monitoring for drift as the policy book evolves.
+
+```{r shutdown}
+#| label: shutdown
+#| include: false
+
+h2o.shutdown(prompt = FALSE)
+```
